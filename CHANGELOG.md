@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [6.0.0](https://github.com/julianitor/truesign-fastify-hook/compare/v5.0.2...v6.0.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* `encryptionKey` is replaced by `encryptionKeys`: `gcm`, plus an optional `legacyCbc` that takes the key used until now. `decryptTruesignToken` and a custom `decryptFunction` receive that object instead of a single key.
+
+### Features
+
+* decrypt AES-256-GCM tokens alongside the legacy ones ([85fbc66](https://github.com/julianitor/truesign-fastify-hook/commit/85fbc66da74c55afb93f9053512d7b3118439c55))
+
 ### [5.0.2](https://github.com/julianitor/truesign-fastify-hook/compare/v5.0.1...v5.0.2) (2026-01-19)
 
 ### [5.0.1](https://github.com/julianitor/truesign-fastify-hook/compare/v5.0.0...v5.0.1) (2026-01-19)

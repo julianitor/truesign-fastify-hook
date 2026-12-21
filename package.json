@@ -1,6 +1,6 @@
 {
   "name": "truesign-fastify-hook",
-  "version": "5.0.2",
+  "version": "6.0.0",
   "description": "Simple Fastify hook for handling requests with truesign tokens on query string",
   "repository": {
     "type": "git",
