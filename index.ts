@@ -61,7 +61,7 @@ type DecryptedTokenBase = {
    *
    * Maximum 80 characters.
    *
-   * Examples of useful contents are CRSF/one-time tokens, identifiers for your own rate-limiting logic, etc...
+   * Examples of useful contents are CSRF/one-time tokens, identifiers for your own rate-limiting logic, etc...
    */
   meta?: string,
 };
@@ -198,39 +198,154 @@ export function extractTrueSignToken(options: ExtractTrueSignTokenOptions = {}):
 }
 
 /**
- * Decrypts token with encryptionKey and returns a JSON with the decrypted info.
+ * Encryption keys of the Truesign rules (endpoints) whose tokens are accepted, as listed in your
+ * [Truesign dashboard](https://my.truesign.ai/dashboard#endpoints).
  *
- * If the token is invalid or decryption fails, it returns `null`.
- *
- * @see https://my.truesign.ai/docs
- * @param encryptionKey string
- * @param token string
- * @returns DecryptedToken or `null` if decryption failed
+ * Truesign encrypts tokens with AES-256-GCM. Rules that existed before it moved to that encryption keep issuing
+ * AES-256-CBC tokens, and a token does not say which kind it is. A service whose clients ask rules of both kinds for
+ * tokens therefore needs one key of each.
  */
-export function decryptTruesignToken(encryptionKey: string, token: string): DecryptedToken | null {
-  const IV_LENGTH = 16; // For AES-256-CBC, this is always 16
+export type TruesignEncryptionKeys = {
+  /**
+   * Key of the rule that issues AES-256-GCM tokens: the base64 of 32 bytes (44 characters).
+   */
+  gcm: string;
+  /**
+   * Key of the rule that issues legacy AES-256-CBC tokens (32 characters).
+   *
+   * Only needed while some of your clients still ask such a rule for tokens. Leave it out once all of them ask a rule
+   * that issues AES-256-GCM tokens.
+   */
+  legacyCbc?: string;
+};
 
-  if (token.length < IV_LENGTH) {
+const AES_256_KEY_BYTES = 32;
+// Layout of an AES-256-GCM token once its base64 is decoded: IV, encrypted message, authentication tag
+const GCM_IV_BYTES = 12;
+const GCM_AUTH_TAG_BYTES = 12;
+// A legacy token starts with its IV as plain characters, followed by the encrypted message in base64
+const LEGACY_CBC_IV_CHARS = 16;
+
+/**
+ * Checks that each key can be a key of its kind.
+ *
+ * Done once, when the hook is created, so that a mistyped key, or the two keys swapped, stops the service at start-up
+ * instead of answering 401 to every request.
+ *
+ * @throws {Error} Naming the key that is missing or malformed. The message never contains the key.
+ */
+function assertValidEncryptionKeys(encryptionKeys: TruesignEncryptionKeys | undefined): void {
+  if (!encryptionKeys?.gcm) {
+    throw new Error('`encryptionKeys.gcm` is required when `allowUnauthenticated` is false');
+  }
+
+  if (Buffer.from(encryptionKeys.gcm, 'base64').length !== AES_256_KEY_BYTES) {
+    throw new Error('`encryptionKeys.gcm` must be the base64 of 32 bytes (44 characters)');
+  }
+
+  if (
+    encryptionKeys.legacyCbc !== undefined
+    && Buffer.byteLength(encryptionKeys.legacyCbc) !== AES_256_KEY_BYTES
+  ) {
+    throw new Error('`encryptionKeys.legacyCbc` must be 32 characters long');
+  }
+}
+
+/**
+ * Parses the text of a decrypted token.
+ *
+ * @returns The token, or `null` when the text is JSON but not an object
+ * @throws {SyntaxError} When the text is not JSON
+ */
+function parseTokenPayload(decryptedTxt: string): DecryptedToken | null {
+  const payload: unknown = JSON.parse(decryptedTxt);
+
+  // Here we assume that a decrypted object conforms to DecryptedToken, which should be true since only Truesign could
+  // have generated it. Anything else `JSON.parse` accepts (`null`, a number...) is refused, because the code that
+  // receives the token reads its fields.
+  return isRecord(payload) ? (payload as DecryptedToken) : null;
+}
+
+/**
+ * Decrypts an AES-256-GCM token.
+ *
+ * @see https://docs.truesign.ai/#decrypting
+ * @returns The token, or `null` if it is not a token encrypted with this key
+ */
+function decryptGcmToken(key: string, token: string): DecryptedToken | null {
+  try {
+    const data = Buffer.from(token, 'base64');
+    if (data.length < GCM_IV_BYTES + GCM_AUTH_TAG_BYTES) {
+      return null;
+    }
+
+    const iv = data.subarray(0, GCM_IV_BYTES);
+    const encryptedMsg = data.subarray(GCM_IV_BYTES, data.length - GCM_AUTH_TAG_BYTES);
+    const authTag = data.subarray(data.length - GCM_AUTH_TAG_BYTES);
+
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      Buffer.from(key, 'base64'),
+      iv,
+      { authTagLength: GCM_AUTH_TAG_BYTES },
+    );
+    decipher.setAuthTag(authTag);
+    const decryptedTxt = Buffer.concat([decipher.update(encryptedMsg), decipher.final()]).toString('utf8');
+
+    return parseTokenPayload(decryptedTxt);
+  } catch {
+    // Tokens are user-controlled input, so decryption can fail for many reasons (a token of the other kind, a wrong
+    // key, a tampered token, invalid json...). None of them should break the request flow.
+    return null;
+  }
+}
+
+/**
+ * Decrypts a legacy AES-256-CBC token.
+ *
+ * @returns The token, or `null` if it is not a token encrypted with this key
+ */
+function decryptLegacyCbcToken(key: string, token: string): DecryptedToken | null {
+  if (token.length < LEGACY_CBC_IV_CHARS) {
     return null;
   }
 
   try {
-    const iv = token.substring(0, IV_LENGTH);
-    const encryptedMsg = token.substring(IV_LENGTH);
-    const decipher = crypto.createDecipheriv('aes-256-cbc', encryptionKey, iv);
+    const iv = token.substring(0, LEGACY_CBC_IV_CHARS);
+    const encryptedMsg = token.substring(LEGACY_CBC_IV_CHARS);
+    const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
     let decryptedTxt = decipher.update(encryptedMsg, 'base64', 'utf8');
     decryptedTxt += decipher.final('utf8');
 
-    // Here we assume that the decrypted text conforms to DecryptedToken, which should be true since only Truesign
-    // could have generated it.
-    return JSON.parse(decryptedTxt) as DecryptedToken;
-  } catch (error) {
-    // Since Truesign tokens are user-controlled input, decryption can fail for many reasons (invalid base64, invalid
-    // iv, invalid json...)
-    // We log the error for debugging purposes, but we don't throw to avoid breaking the request flow.
-    console.warn('Error decrypting Truesign token:', error);
+    return parseTokenPayload(decryptedTxt);
+  } catch {
+    // Same as for AES-256-GCM tokens: user-controlled input must not break the request flow.
     return null;
   }
+}
+
+/**
+ * Decrypts a token with the key of its kind and returns a JSON with the decrypted info.
+ *
+ * If the token is invalid or no key decrypts it, it returns `null`.
+ *
+ * @see https://docs.truesign.ai/#decrypting
+ * @param encryptionKeys Keys of the rules whose tokens are accepted
+ * @param token string
+ * @returns DecryptedToken or `null` if decryption failed
+ */
+export function decryptTruesignToken(encryptionKeys: TruesignEncryptionKeys, token: string): DecryptedToken | null {
+  // AES-256-GCM goes first: a token does not say which kind it is, and only GCM can tell for certain that a token is
+  // not its own (its authentication tag fails). CBC has no such check, so it only gets what GCM has refused.
+  const decryptedToken = decryptGcmToken(encryptionKeys.gcm, token)
+    ?? (encryptionKeys.legacyCbc === undefined ? null : decryptLegacyCbcToken(encryptionKeys.legacyCbc, token));
+
+  if (decryptedToken === null) {
+    // Logged for debugging purposes: it tells a misconfigured key (every token fails) from the odd forged token.
+    console.warn('Truesign token rejected: no configured encryption key decrypts it');
+  }
+
+  return decryptedToken;
 }
 
 export type ShouldAcceptTokenFunction<AdditionalConfig extends Record<string, unknown> = {}> = (
@@ -243,7 +358,7 @@ export type ExtractTokenFunction = (
 ) => string | null;
 
 export type DecryptTokenFunction = (
-  encryptionKey: string,
+  encryptionKeys: TruesignEncryptionKeys,
   token: string,
 ) => DecryptedToken | null;
 
@@ -255,9 +370,11 @@ export type DecryptTokenFunction = (
 export type TruesignHookConfig<Additional extends Record<string, unknown> = {}> =
   & {
     /**
-     * Token encryption key, as listed in your [Truesign dashboard](https://my.truesign.ai/dashboard#endpoints).
+     * Token encryption keys, as listed in your [Truesign dashboard](https://my.truesign.ai/dashboard#endpoints).
+     *
+     * Checked when the hook is created, unless `allowUnauthenticated` is `true`.
      */
-    encryptionKey: string;
+    encryptionKeys: TruesignEncryptionKeys;
     /**
      * If `true`, the hook will allow all requests, completely bypassing the hook.
      */
@@ -303,6 +420,7 @@ export type TruesignHookConfig<Additional extends Record<string, unknown> = {}> 
  *
  * @param config TruesignHookConfig
  * @returns Fastify hook function
+ * @throws {Error} If `allowUnauthenticated` is not `true` and a key of `encryptionKeys` is missing or malformed
  */
 export function getTruesignHook<AdditionalConfig extends Record<string, unknown> = {}>(
   config: TruesignHookConfig<AdditionalConfig>
@@ -313,9 +431,7 @@ export function getTruesignHook<AdditionalConfig extends Record<string, unknown>
     };
   }
 
-  if (!config.encryptionKey) {
-    throw new Error('`encryptionKey` is required when `allowUnauthenticated` is false');
-  }
+  assertValidEncryptionKeys(config.encryptionKeys);
 
   const shouldAcceptToken = config.shouldAcceptToken ?? (() => true);
   const extractToken = config.extractToken ?? extractTrueSignToken();
@@ -333,7 +449,7 @@ export function getTruesignHook<AdditionalConfig extends Record<string, unknown>
         return res.code(401).send();
       }
 
-      const decryptedToken = decryptFunction(config.encryptionKey, tsToken);
+      const decryptedToken = decryptFunction(config.encryptionKeys, tsToken);
       if (decryptedToken === null || !shouldAcceptToken(decryptedToken, config)) {
         return res.code(401).send();
       }
